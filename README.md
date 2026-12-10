@@ -60,7 +60,7 @@ A URL without a scheme gets `http://`, as in curl.
 | `--max-redirs N` | Redirect limit for `-L` (default 50) |
 | `-i, --include` | Print response headers |
 | `-I, --head` | Send HEAD and print the headers |
-| `-o, --output FILE` | Write the body to a file |
+| `-o, --output FILE` | Write the body to a file and quarantine it (see below) |
 | `-f, --fail` | Exit 22 on HTTP status 400 or higher |
 | `-s, --silent` | Print no errors, except blocks |
 | `-v, --verbose` | Print verdicts and request details to stderr |
@@ -89,6 +89,23 @@ hybrid key exchange X25519MLKEM768 when the server supports it.
 Trusted roots come from the bundled Mozilla set (`webpki-roots`), not the
 macOS keychain. A CA that is only in the keychain is not trusted.
 
+## Quarantine
+
+A file written with `-o` gets the `com.apple.quarantine` attribute, like a
+browser download. When you open it, Gatekeeper and XProtect check it. This
+catches malware on hosts that Safe Browsing does not flag, such as a
+malicious binary on a reputable CDN.
+
+`safecurl` sets the attribute through Foundation's
+`NSURLQuarantinePropertiesKey`, so macOS also records the download in its
+quarantine events database with `safecurl` as the agent. Any user name and
+password in the URL are removed before they are recorded.
+
+The file is quarantined before any data is written, so a partial download is
+quarantined too. If the attribute cannot be set, `safecurl` deletes the file
+and exits with code 23. Output to stdout is not quarantined, because
+`safecurl` cannot mark a file that the shell creates. Use `-o` for downloads.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -98,6 +115,7 @@ macOS keychain. A CA that is only in the keychain is not trusted.
 | 2 | Usage error |
 | 6 | The host name did not resolve |
 | 22 | HTTP status 400 or higher with `-f` |
+| 23 | The output file could not be quarantined |
 | 35 | TLS handshake failed |
 | 47 | Too many redirects |
 | 60 | Server certificate failed verification |

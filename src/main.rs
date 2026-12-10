@@ -1,7 +1,9 @@
+mod quarantine;
 mod ssb;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +11,7 @@ use std::time::Duration;
 use clap::Parser;
 use url::Url;
 
-/// Exit codes. 0-99 mirror curl where they overlap (6 DNS, 22 --fail, 35 TLS,
+/// Exit codes. 0-99 mirror curl where they overlap (6 DNS, 22 --fail, 23 write, 35 TLS,
 /// 47 redirects, 60 certificate); the Safe Browsing ones are our own.
 const EXIT_BLOCKED: u8 = 100;
 const EXIT_CHECK_FAILED: u8 = 101;
@@ -18,6 +20,7 @@ const EXIT_TOO_MANY_REDIRECTS: u8 = 47;
 const EXIT_DNS: u8 = 6;
 const EXIT_TLS: u8 = 35;
 const EXIT_TLS_CERT: u8 = 60;
+const EXIT_WRITE: u8 = 23;
 const EXIT_OTHER: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
@@ -224,6 +227,7 @@ fn read_body(args: &Args) -> Result<Option<Vec<u8>>, Fail> {
 
 fn run(args: &Args) -> Result<(), Fail> {
     let mut url = parse_url(&args.url)?;
+    let origin_url = url.clone();
     let checker = ssb::Checker::new(Duration::from_secs_f64(args.check_timeout));
     let checker = match checker {
         Ok(c) => Some(c),
@@ -341,9 +345,19 @@ fn run(args: &Args) -> Result<(), Fail> {
     }
 
     let mut out: Box<dyn Write> = match &args.output {
-        Some(path) => Box::new(
-            File::create(path).map_err(|e| Fail(EXIT_OTHER, format!("can't write {path}: {e}")))?,
-        ),
+        Some(path) => {
+            let file = File::create(path)
+                .map_err(|e| Fail(EXIT_OTHER, format!("can't write {path}: {e}")))?;
+            // Quarantine before writing, so a partial download is marked too.
+            // Skip /dev/null and other non-regular files.
+            if file.metadata()?.is_file()
+                && let Err(e) = quarantine::mark(Path::new(path), &url, &origin_url)
+            {
+                let _ = std::fs::remove_file(path);
+                return Err(Fail(EXIT_WRITE, format!("can't quarantine {path}: {e}")));
+            }
+            Box::new(file)
+        }
         None => Box::new(io::stdout().lock()),
     };
     if args.include || args.head {
