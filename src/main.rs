@@ -22,7 +22,56 @@ const EXIT_TLS: u8 = 35;
 const EXIT_TLS_CERT: u8 = 60;
 const EXIT_WRITE: u8 = 23;
 const EXIT_OTHER: u8 = 1;
+const EXIT_UNSUPPORTED_PROTOCOL: u8 = 1;
 const EXIT_USAGE: u8 = 2;
+const EXIT_URL_MALFORMAT: u8 = 3;
+
+/// The schemes --proto and --proto-redir allow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Protocols(u8);
+
+impl Protocols {
+    const NONE: Self = Self(0);
+    const HTTP: Self = Self(1);
+    const HTTPS: Self = Self(2);
+    const ALL: Self = Self(3);
+
+    fn allows(self, scheme: &str) -> bool {
+        match scheme {
+            "http" => self.0 & Self::HTTP.0 != 0,
+            "https" => self.0 & Self::HTTPS.0 != 0,
+            _ => false,
+        }
+    }
+}
+
+/// curl's --proto syntax: comma-separated protocols, each with an optional
+/// "+" (add, the default), "-" (remove) or "=" (allow only these). "all"
+/// names every protocol. Unknown protocols are ignored with a warning.
+fn parse_protocols(spec: &str) -> Result<Protocols, String> {
+    let mut allowed = Protocols::ALL;
+    for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let (op, name) = match token.as_bytes()[0] {
+            op @ (b'+' | b'-' | b'=') => (op, &token[1..]),
+            _ => (b'+', token),
+        };
+        let set = match name.to_ascii_lowercase().as_str() {
+            "all" => Protocols::ALL,
+            "http" => Protocols::HTTP,
+            "https" => Protocols::HTTPS,
+            _ => {
+                eprintln!("safecurl: warning: unrecognized protocol '{name}'");
+                Protocols::NONE
+            }
+        };
+        allowed = match op {
+            b'=' => set,
+            b'-' => Protocols(allowed.0 & !set.0),
+            _ => Protocols(allowed.0 | set.0),
+        };
+    }
+    Ok(allowed)
+}
 
 /// curl, but every URL (including each redirect hop) is checked against
 /// Safari's Safe Browsing service before any request is sent.
@@ -104,6 +153,14 @@ struct Args {
     #[arg(long, default_value_t = 30.0)]
     check_timeout: f64,
 
+    /// Protocols to allow, in curl's syntax. "=https" allows only HTTPS.
+    #[arg(long, value_name = "PROTOCOLS", value_parser = parse_protocols, default_value = "all")]
+    proto: Protocols,
+
+    /// Protocols to allow on redirects with -L. --proto also applies.
+    #[arg(long, value_name = "PROTOCOLS", value_parser = parse_protocols, default_value = "all")]
+    proto_redir: Protocols,
+
     /// Print help.
     #[arg(short = 'h', long, action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -142,6 +199,41 @@ fn parse_url(raw: &str) -> Result<Url, Fail> {
         "http" | "https" => Ok(url),
         s => Err(Fail(EXIT_USAGE, format!("unsupported scheme {s}"))),
     }
+}
+
+fn allow_scheme(url: &Url, allowed: Protocols, flag: &str) -> Result<(), Fail> {
+    if allowed.allows(url.scheme()) {
+        return Ok(());
+    }
+    Err(Fail(
+        EXIT_UNSUPPORTED_PROTOCOL,
+        format!("{url}: protocol {} is not allowed by {flag}", url.scheme()),
+    ))
+}
+
+/// A user name in a URL hides the real host, as in https://bank.example@evil.example.
+/// The message leaves out the URL, so a password in it is not printed.
+fn reject_user_info(url: &Url) -> Result<(), Fail> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    Err(Fail(
+        EXIT_URL_MALFORMAT,
+        format!(
+            "refusing a URL with a user name or password (host {})",
+            url.host_str().unwrap_or("")
+        ),
+    ))
+}
+
+/// The checks every URL must pass before Safe Browsing sees it.
+fn vet(url: &Url, args: &Args, redirect: bool) -> Result<(), Fail> {
+    reject_user_info(url)?;
+    allow_scheme(url, args.proto, "--proto")?;
+    if redirect {
+        allow_scheme(url, args.proto_redir, "--proto-redir")?;
+    }
+    Ok(())
 }
 
 fn check(checker: &ssb::Checker, url: &Url, args: &Args) -> Result<(), Fail> {
@@ -227,6 +319,7 @@ fn read_body(args: &Args) -> Result<Option<Vec<u8>>, Fail> {
 
 fn run(args: &Args) -> Result<(), Fail> {
     let mut url = parse_url(&args.url)?;
+    vet(&url, args, false)?;
     let origin_url = url.clone();
     let checker = ssb::Checker::new(Duration::from_secs_f64(args.check_timeout));
     let checker = match checker {
@@ -318,6 +411,7 @@ fn run(args: &Args) -> Result<(), Fail> {
                 url = url
                     .join(&loc)
                     .map_err(|e| Fail(EXIT_OTHER, format!("bad redirect Location {loc:?}: {e}")))?;
+                vet(&url, args, true)?;
                 // Same rewrite curl and browsers do.
                 if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                     if method != "HEAD" {
@@ -431,4 +525,58 @@ fn write_headers(resp: &ureq::Response, out: &mut dyn Write) -> io::Result<()> {
         }
     }
     write!(out, "\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(spec: &str) -> Protocols {
+        parse_protocols(spec).unwrap()
+    }
+
+    #[test]
+    fn proto_syntax_matches_curl() {
+        assert_eq!(p("=https"), Protocols::HTTPS);
+        assert_eq!(p("-http"), Protocols::HTTPS);
+        assert_eq!(p("-all,https"), Protocols::HTTPS);
+        assert_eq!(p("=http,https"), Protocols::ALL);
+        assert_eq!(p("=http,+https"), Protocols::ALL);
+        assert_eq!(p("all"), Protocols::ALL);
+        assert_eq!(p("-all"), Protocols::NONE);
+        assert_eq!(p("=HTTPS"), Protocols::HTTPS);
+        // Unknown protocols are ignored, as in curl.
+        assert_eq!(p("=https,ftp"), Protocols::HTTPS);
+        assert_eq!(p("=ftp"), Protocols::NONE);
+    }
+
+    #[test]
+    fn proto_allows_scheme() {
+        let url = Url::parse("http://example.com/").unwrap();
+        assert!(allow_scheme(&url, Protocols::ALL, "--proto").is_ok());
+        let Err(Fail(code, msg)) = allow_scheme(&url, Protocols::HTTPS, "--proto") else {
+            panic!("http allowed by =https");
+        };
+        assert_eq!(code, EXIT_UNSUPPORTED_PROTOCOL);
+        assert!(msg.contains("--proto"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_user_info() {
+        for raw in [
+            "https://user@example.com/",
+            "https://user:secret@example.com/",
+            "https://:secret@example.com/",
+            "https://google.com@evil.example/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let Err(Fail(code, msg)) = reject_user_info(&url) else {
+                panic!("{raw} accepted");
+            };
+            assert_eq!(code, EXIT_URL_MALFORMAT);
+            assert!(!msg.contains("secret"), "message leaks the password: {msg}");
+        }
+        let url = Url::parse("https://example.com/a@b?c=d@e").unwrap();
+        assert!(reject_user_info(&url).is_ok());
+    }
 }
