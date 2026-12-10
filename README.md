@@ -35,7 +35,8 @@ so it can check each hop.
 ## Install
 
 ```bash
-brew install pmarkowsky/tap/safecurl
+brew tap pmarkowsky/safecurl
+brew install safecurl
 ```
 
 ## Build
