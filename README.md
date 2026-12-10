@@ -1,0 +1,114 @@
+# safecurl
+
+`safecurl` is a small curl-like HTTP client for macOS. Before it sends a
+request, it checks the URL with Safari's Safe Browsing service. If the URL is
+flagged as phishing, malware or unwanted software, `safecurl` refuses to fetch
+it. With `-L`, it checks every redirect target before it follows the redirect.
+
+```console
+$ safecurl https://testsafebrowsing.appspot.com/s/phishing.html
+safecurl: blocked https://testsafebrowsing.appspot.com/s/phishing.html: Safe Browsing flags it as phishing
+$ echo $?
+100
+```
+
+## How it works
+
+Safari's Safe Browsing lives in the private `SafariSafeBrowsing.framework`. The
+per-user `com.apple.Safari.SafeBrowsing.Service` agent keeps hash-prefix
+databases for Google and Apple in sync. A lookup hashes the URL and checks the
+prefixes locally. Only a prefix hit goes to the provider for a full-hash check.
+
+`safecurl` loads the framework at run time with `dlopen` and calls
+`-[SSBLookupContext _lookUpURL:isMainFrame:hasHighConfidenceOfSafety:ignoreEnableState:completionHandler:]`
+through `objc2`. It does not link against the private framework. The interface
+came from reverse engineering on macOS 27.2.
+See `research-playground/safebrowsing-probe` for the details.
+
+The lookup passes `ignoreEnableState: 0`, the same value Safari's
+`_forceLookUpURL:` uses. The check runs even when Safari's "Warn when visiting
+a fraudulent website" setting is off.
+
+The HTTP client is `ureq` with `rustls`. `safecurl` follows redirects itself,
+so it can check each hop.
+
+## Build
+
+```bash
+cargo build --release
+target/release/safecurl --help
+```
+
+It needs macOS with Safari installed. The framework is private, so a macOS
+update can change or remove the interface.
+
+## Usage
+
+```bash
+safecurl [OPTIONS] <URL>
+```
+
+A URL without a scheme gets `http://`, as in curl.
+
+| Option | What it does |
+| --- | --- |
+| `-X, --request METHOD` | Request method |
+| `-H, --header "Name: value"` | Add a header. Repeatable. |
+| `-d, --data DATA` | Request body. `@file` reads a file and `@-` reads stdin. Sends POST unless `-X` is set. |
+| `-A, --user-agent UA` | User-Agent header |
+| `-L, --location` | Follow redirects. Each target is checked first. |
+| `--max-redirs N` | Redirect limit for `-L` (default 50) |
+| `-i, --include` | Print response headers |
+| `-I, --head` | Send HEAD and print the headers |
+| `-o, --output FILE` | Write the body to a file |
+| `-f, --fail` | Exit 22 on HTTP status 400 or higher |
+| `-s, --silent` | Print no errors, except blocks |
+| `-v, --verbose` | Print verdicts and request details to stderr |
+| `-m, --max-time SECONDS` | Time limit for the transfer |
+| `--tlsv1.2` | Allow TLS 1.2. The default is TLS 1.3 only. |
+| `--tlsv1.3` | Require TLS 1.3 (the default) |
+| `--check-only` | Print the Safe Browsing verdict and do not fetch |
+| `--fail-open` | Fetch even when the Safe Browsing lookup fails |
+| `--check-timeout SECONDS` | Time limit for each lookup (default 30) |
+
+Check a URL without fetching it:
+
+```console
+$ safecurl --check-only https://testsafebrowsing.appspot.com/s/malware.html
+https://testsafebrowsing.appspot.com/s/malware.html  UNSAFE (malware)
+  SSBProviderGoogle: malware
+  SSBProviderApple: no match
+```
+
+## TLS
+
+TLS 1.3 is the only version allowed by default. Use `--tlsv1.2` to also allow
+TLS 1.2. The crypto provider is aws-lc-rs, which negotiates the post-quantum
+hybrid key exchange X25519MLKEM768 when the server supports it.
+
+Trusted roots come from the bundled Mozilla set (`webpki-roots`), not the
+macOS keychain. A CA that is only in the keychain is not trusted.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Other error, such as DNS or connection failure |
+| 2 | Usage error |
+| 22 | HTTP status 400 or higher with `-f` |
+| 35 | TLS handshake failed |
+| 47 | Too many redirects |
+| 60 | Server certificate failed verification |
+| 100 | Blocked: Safe Browsing flagged the URL |
+| 101 | The Safe Browsing lookup failed, so nothing was fetched |
+
+Codes below 100 match curl's meaning.
+
+## Limits
+
+- Only a subset of curl's options exists. There is no proxy support, `-k`,
+  cookies, multipart `-F`, or more than one URL.
+- `safecurl` fails closed. If the framework does not load or a lookup fails,
+  it does not fetch. Use `--fail-open` to change this.
+- Safari's on-device LLM phishing checker (`LLMSafetyChecker`) is not used.

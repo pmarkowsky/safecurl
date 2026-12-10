@@ -1,0 +1,354 @@
+mod ssb;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use url::Url;
+
+/// Exit codes. 0-99 mirror curl where they overlap (22 --fail, 35 TLS,
+/// 47 redirects, 60 certificate); the Safe Browsing ones are our own.
+const EXIT_BLOCKED: u8 = 100;
+const EXIT_CHECK_FAILED: u8 = 101;
+const EXIT_FAIL: u8 = 22;
+const EXIT_TOO_MANY_REDIRECTS: u8 = 47;
+const EXIT_TLS: u8 = 35;
+const EXIT_TLS_CERT: u8 = 60;
+const EXIT_OTHER: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+/// curl, but every URL (including each redirect hop) is checked against
+/// Safari's Safe Browsing service before any request is sent.
+#[derive(Parser)]
+#[command(version, disable_help_flag = true)]
+struct Args {
+    /// URL to fetch. A URL without a scheme gets http://, as in curl.
+    url: String,
+
+    /// Request method.
+    #[arg(short = 'X', long = "request")]
+    method: Option<String>,
+
+    /// Extra header, "Name: value". Repeatable.
+    #[arg(short = 'H', long = "header")]
+    headers: Vec<String>,
+
+    /// Request body. "@file" reads a file, "@-" reads stdin. Repeats join with '&'.
+    #[arg(short = 'd', long = "data")]
+    data: Vec<String>,
+
+    /// User-Agent header.
+    #[arg(short = 'A', long = "user-agent")]
+    user_agent: Option<String>,
+
+    /// Follow redirects, checking each new URL first.
+    #[arg(short = 'L', long)]
+    location: bool,
+
+    /// Maximum redirects to follow with -L.
+    #[arg(long, default_value_t = 50)]
+    max_redirs: u32,
+
+    /// Include response headers in the output.
+    #[arg(short = 'i', long)]
+    include: bool,
+
+    /// Send HEAD and print only the headers.
+    #[arg(short = 'I', long)]
+    head: bool,
+
+    /// Write the body to FILE instead of stdout.
+    #[arg(short = 'o', long)]
+    output: Option<String>,
+
+    /// Exit 22 without printing the body on HTTP status 400 or higher.
+    #[arg(short = 'f', long)]
+    fail: bool,
+
+    /// Print nothing to stderr except blocks.
+    #[arg(short = 's', long)]
+    silent: bool,
+
+    /// Print Safe Browsing verdicts and request details to stderr.
+    #[arg(short = 'v', long)]
+    verbose: bool,
+
+    /// Seconds to wait for the whole transfer.
+    #[arg(short = 'm', long = "max-time")]
+    max_time: Option<f64>,
+
+    /// Allow TLS 1.2. The default is TLS 1.3 only.
+    #[arg(long = "tlsv1.2")]
+    tlsv1_2: bool,
+
+    /// Require TLS 1.3 (the default; accepted for curl compatibility).
+    #[arg(long = "tlsv1.3", conflicts_with = "tlsv1_2")]
+    tlsv1_3: bool,
+
+    /// Check the URL and print the verdict; don't fetch it.
+    #[arg(long)]
+    check_only: bool,
+
+    /// Fetch anyway when the Safe Browsing lookup itself fails.
+    #[arg(long)]
+    fail_open: bool,
+
+    /// Seconds to wait for each Safe Browsing lookup.
+    #[arg(long, default_value_t = 30.0)]
+    check_timeout: f64,
+
+    /// Print help.
+    #[arg(short = 'h', long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+}
+
+struct Fail(u8, String);
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Fail(EXIT_OTHER, e.to_string())
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fail(code, msg)) => {
+            if !args.silent || code == EXIT_BLOCKED {
+                eprintln!("safecurl: {msg}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn parse_url(raw: &str) -> Result<Url, Fail> {
+    let with_scheme = if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") };
+    let url = Url::parse(&with_scheme).map_err(|e| Fail(EXIT_USAGE, format!("bad URL {raw}: {e}")))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        s => Err(Fail(EXIT_USAGE, format!("unsupported scheme {s}"))),
+    }
+}
+
+fn check(checker: &ssb::Checker, url: &Url, args: &Args) -> Result<(), Fail> {
+    let verdict = match checker.check(url.as_str()) {
+        Ok(v) => v,
+        Err(e) if args.fail_open => {
+            if !args.silent {
+                eprintln!("safecurl: warning: Safe Browsing check failed, continuing (--fail-open): {e}");
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(Fail(EXIT_CHECK_FAILED, format!("Safe Browsing check failed for {url}: {e}"))),
+    };
+
+    if args.verbose || args.check_only {
+        let labels = verdict.threats.labels();
+        let summary = if labels.is_empty() { "clean".to_string() } else { format!("UNSAFE ({})", labels.join(", ")) };
+        let line = format!("{url}  {summary}");
+        if args.check_only { println!("{line}") } else { eprintln!("* safe browsing: {line}") }
+        for p in &verdict.providers {
+            let l = p.threats.labels();
+            let detail = if l.is_empty() { "no match".to_string() } else { l.join(", ") };
+            let line = format!("  {}: {detail}", p.provider);
+            if args.check_only { println!("{line}") } else { eprintln!("*{line}") }
+        }
+    }
+
+    if verdict.threats.is_unsafe() {
+        return Err(Fail(
+            EXIT_BLOCKED,
+            format!("blocked {url}: Safe Browsing flags it as {}", verdict.threats.labels().join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+fn read_body(args: &Args) -> Result<Option<Vec<u8>>, Fail> {
+    if args.data.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for d in &args.data {
+        let part = match d.strip_prefix('@') {
+            Some("-") => {
+                let mut buf = Vec::new();
+                io::stdin().read_to_end(&mut buf)?;
+                buf
+            }
+            Some(path) => std::fs::read(path).map_err(|e| Fail(EXIT_OTHER, format!("can't read {path}: {e}")))?,
+            None => d.as_bytes().to_vec(),
+        };
+        parts.push(part);
+    }
+    Ok(Some(parts.join(&b'&')))
+}
+
+fn run(args: &Args) -> Result<(), Fail> {
+    let mut url = parse_url(&args.url)?;
+    let checker = ssb::Checker::new(Duration::from_secs_f64(args.check_timeout));
+    let checker = match checker {
+        Ok(c) => Some(c),
+        Err(e) if args.fail_open && !args.check_only => {
+            if !args.silent {
+                eprintln!("safecurl: warning: {e}; continuing unchecked (--fail-open)");
+            }
+            None
+        }
+        Err(e) => return Err(Fail(EXIT_CHECK_FAILED, e)),
+    };
+
+    if args.check_only {
+        return check(checker.as_ref().unwrap(), &url, args);
+    }
+
+    let mut body = read_body(args)?;
+    let mut method = match (&args.method, args.head, &body) {
+        (Some(m), _, _) => m.to_uppercase(),
+        (None, true, _) => "HEAD".into(),
+        (None, false, Some(_)) => "POST".into(),
+        (None, false, None) => "GET".into(),
+    };
+
+    let mut builder = ureq::AgentBuilder::new()
+        .tls_config(tls_config(args.tlsv1_2))
+        .redirects(0)
+        .user_agent(args.user_agent.as_deref().unwrap_or(concat!("safecurl/", env!("CARGO_PKG_VERSION"))));
+    if let Some(t) = args.max_time {
+        builder = builder.timeout(Duration::from_secs_f64(t));
+    }
+    let agent = builder.build();
+
+    let mut redirects = 0;
+    let response = loop {
+        if let Some(checker) = &checker {
+            check(checker, &url, args)?;
+        }
+
+        let mut req = agent.request(&method, url.as_str());
+        for h in &args.headers {
+            let (name, value) = h
+                .split_once(':')
+                .ok_or_else(|| Fail(EXIT_USAGE, format!("bad header {h:?}, want \"Name: value\"")))?;
+            req = req.set(name.trim(), value.trim());
+        }
+        let has_content_type = args.headers.iter().any(|h| h.to_ascii_lowercase().starts_with("content-type:"));
+        if body.is_some() && !has_content_type {
+            req = req.set("Content-Type", "application/x-www-form-urlencoded");
+        }
+        if args.verbose {
+            eprintln!("> {method} {url}");
+        }
+
+        let result = match &body {
+            Some(b) => req.send_bytes(b),
+            None => req.call(),
+        };
+        let resp = match result {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(Fail(transport_exit_code(&e), e.to_string())),
+        };
+
+        let status = resp.status();
+        let location = resp.header("location").map(str::to_owned);
+        match location {
+            Some(loc) if args.location && (300..400).contains(&status) => {
+                redirects += 1;
+                if redirects > args.max_redirs {
+                    return Err(Fail(EXIT_TOO_MANY_REDIRECTS, format!("more than {} redirects", args.max_redirs)));
+                }
+                if args.include {
+                    write_headers(&resp, &mut io::stdout())?;
+                }
+                url = url
+                    .join(&loc)
+                    .map_err(|e| Fail(EXIT_OTHER, format!("bad redirect Location {loc:?}: {e}")))?;
+                // Same rewrite curl and browsers do.
+                if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                    if method != "HEAD" {
+                        method = "GET".into();
+                    }
+                    body = None;
+                }
+                if args.verbose {
+                    eprintln!("* redirect {status} -> {url}");
+                }
+            }
+            _ => break resp,
+        }
+    };
+
+    let status = response.status();
+    if args.verbose {
+        eprintln!("< {} {}", status, response.status_text());
+    }
+    if args.fail && status >= 400 {
+        return Err(Fail(EXIT_FAIL, format!("the requested URL returned error: {status}")));
+    }
+
+    let mut out: Box<dyn Write> = match &args.output {
+        Some(path) => Box::new(File::create(path).map_err(|e| Fail(EXIT_OTHER, format!("can't write {path}: {e}")))?),
+        None => Box::new(io::stdout().lock()),
+    };
+    if args.include || args.head {
+        write_headers(&response, &mut out)?;
+    }
+    if method != "HEAD" {
+        io::copy(&mut response.into_reader(), &mut out)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// curl's codes for TLS failures: 60 for a bad peer certificate, 35 for the rest.
+fn transport_exit_code(e: &ureq::Error) -> u8 {
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        // io::Error::source() skips the wrapped error, so look inside it too.
+        let tls = s
+            .downcast_ref::<rustls::Error>()
+            .or_else(|| s.downcast_ref::<io::Error>()?.get_ref()?.downcast_ref::<rustls::Error>());
+        match tls {
+            Some(rustls::Error::InvalidCertificate(_)) => return EXIT_TLS_CERT,
+            Some(_) => return EXIT_TLS,
+            None => source = s.source(),
+        }
+    }
+    // Any other failure during the handshake, such as a reset (ureq's message, rtls.rs).
+    if let ureq::Error::Transport(t) = e
+        && t.message() == Some("tls connection init failed")
+    {
+        return EXIT_TLS;
+    }
+    EXIT_OTHER
+}
+
+fn tls_config(allow_tls12: bool) -> Arc<rustls::ClientConfig> {
+    let versions: &[&rustls::SupportedProtocolVersion] = if allow_tls12 {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    } else {
+        &[&rustls::version::TLS13]
+    };
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(versions)
+        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+fn write_headers(resp: &ureq::Response, out: &mut dyn Write) -> io::Result<()> {
+    write!(out, "{} {} {}\r\n", resp.http_version(), resp.status(), resp.status_text())?;
+    for name in resp.headers_names() {
+        for value in resp.all(&name) {
+            write!(out, "{name}: {value}\r\n")?;
+        }
+    }
+    write!(out, "\r\n")
+}
