@@ -77,6 +77,8 @@ A URL without a scheme gets `http://`, as in curl.
 | `--check-only` | Print the Safe Browsing verdict and do not fetch |
 | `--fail-open` | Fetch even when the Safe Browsing lookup fails |
 | `--check-timeout SECONDS` | Time limit for each lookup (default 30) |
+| `--proto PROTOCOLS` | Protocols to allow, in curl's syntax. `=https` allows only HTTPS. |
+| `--proto-redir PROTOCOLS` | Protocols to allow on redirects with `-L` |
 
 Check a URL without fetching it:
 
@@ -86,6 +88,26 @@ https://testsafebrowsing.appspot.com/s/malware.html  UNSAFE (malware)
   SSBProviderGoogle: malware
   SSBProviderApple: no match
 ```
+
+## Allowed URLs
+
+`--proto` and `--proto-redir` take curl's syntax: a comma-separated list of
+`http`, `https` or `all`. A `+` prefix adds a protocol (the default), `-`
+removes it, and `=` allows only the ones listed. To allow HTTPS only,
+redirects included:
+
+```bash
+safecurl --proto =https -L https://example.com
+```
+
+To allow an `http://` start but no redirect from HTTPS back to HTTP, use
+`--proto-redir =https`. A redirect must pass both `--proto` and
+`--proto-redir`. A blocked protocol exits with code 1, as in curl.
+
+`safecurl` refuses any URL with a user name or password in it, such as
+`https://bank.example@evil.example/`. That form hides the real host. The rule
+applies to redirect targets too, and it exits with code 3. There is no option
+to turn it off.
 
 ## TLS
 
@@ -105,8 +127,7 @@ malicious binary on a reputable CDN.
 
 `safecurl` sets the attribute through Foundation's
 `NSURLQuarantinePropertiesKey`, so macOS also records the download in its
-quarantine events database with `safecurl` as the agent. Any user name and
-password in the URL are removed before they are recorded.
+quarantine events database with `safecurl` as the agent.
 
 The file is quarantined before any data is written, so a partial download is
 quarantined too. If the attribute cannot be set, `safecurl` deletes the file
@@ -118,8 +139,9 @@ and exits with code 23. Output to stdout is not quarantined, because
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Other error, such as a connection failure |
+| 1 | A protocol not allowed by `--proto` or `--proto-redir`, or another error, such as a connection failure |
 | 2 | Usage error |
+| 3 | The URL has a user name or password |
 | 6 | The host name did not resolve |
 | 22 | HTTP status 400 or higher with `-f` |
 | 23 | The output file could not be quarantined |
