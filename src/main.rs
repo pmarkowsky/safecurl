@@ -128,8 +128,13 @@ fn main() -> ExitCode {
 }
 
 fn parse_url(raw: &str) -> Result<Url, Fail> {
-    let with_scheme = if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") };
-    let url = Url::parse(&with_scheme).map_err(|e| Fail(EXIT_USAGE, format!("bad URL {raw}: {e}")))?;
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url =
+        Url::parse(&with_scheme).map_err(|e| Fail(EXIT_USAGE, format!("bad URL {raw}: {e}")))?;
     match url.scheme() {
         "http" | "https" => Ok(url),
         s => Err(Fail(EXIT_USAGE, format!("unsupported scheme {s}"))),
@@ -141,30 +146,56 @@ fn check(checker: &ssb::Checker, url: &Url, args: &Args) -> Result<(), Fail> {
         Ok(v) => v,
         Err(e) if args.fail_open => {
             if !args.silent {
-                eprintln!("safecurl: warning: Safe Browsing check failed, continuing (--fail-open): {e}");
+                eprintln!(
+                    "safecurl: warning: Safe Browsing check failed, continuing (--fail-open): {e}"
+                );
             }
             return Ok(());
         }
-        Err(e) => return Err(Fail(EXIT_CHECK_FAILED, format!("Safe Browsing check failed for {url}: {e}"))),
+        Err(e) => {
+            return Err(Fail(
+                EXIT_CHECK_FAILED,
+                format!("Safe Browsing check failed for {url}: {e}"),
+            ));
+        }
     };
 
     if args.verbose || args.check_only {
         let labels = verdict.threats.labels();
-        let summary = if labels.is_empty() { "clean".to_string() } else { format!("UNSAFE ({})", labels.join(", ")) };
+        let summary = if labels.is_empty() {
+            "clean".to_string()
+        } else {
+            format!("UNSAFE ({})", labels.join(", "))
+        };
         let line = format!("{url}  {summary}");
-        if args.check_only { println!("{line}") } else { eprintln!("* safe browsing: {line}") }
+        if args.check_only {
+            println!("{line}")
+        } else {
+            eprintln!("* safe browsing: {line}")
+        }
         for p in &verdict.providers {
             let l = p.threats.labels();
-            let detail = if l.is_empty() { "no match".to_string() } else { l.join(", ") };
+            let detail = if l.is_empty() {
+                "no match".to_string()
+            } else {
+                l.join(", ")
+            };
             let line = format!("  {}: {detail}", p.provider);
-            if args.check_only { println!("{line}") } else { eprintln!("*{line}") }
+            if args.check_only {
+                println!("{line}")
+            } else {
+                eprintln!("*{line}")
+            }
         }
     }
 
     if verdict.threats.is_unsafe() {
         return Err(Fail(
             EXIT_BLOCKED,
-            format!("blocked {url}: Safe Browsing flags it as {}", verdict.threats.labels().join(", ")),
+            format!(
+                "blocked {url}: Safe Browsing flags it as {}",
+                verdict.threats.labels().join(", ")
+            ),
         ));
     }
     Ok(())
@@ -182,7 +213,8 @@ fn read_body(args: &Args) -> Result<Option<Vec<u8>>, Fail> {
                 io::stdin().read_to_end(&mut buf)?;
                 buf
             }
-            Some(path) => std::fs::read(path).map_err(|e| Fail(EXIT_OTHER, format!("can't read {path}: {e}")))?,
+            Some(path) => std::fs::read(path)
+                .map_err(|e| Fail(EXIT_OTHER, format!("can't read {path}: {e}")))?,
             None => d.as_bytes().to_vec(),
         };
         parts.push(part);
@@ -219,7 +251,11 @@ fn run(args: &Args) -> Result<(), Fail> {
     let mut builder = ureq::AgentBuilder::new()
         .tls_config(tls_config(args.tlsv1_2))
         .redirects(0)
-        .user_agent(args.user_agent.as_deref().unwrap_or(concat!("safecurl/", env!("CARGO_PKG_VERSION"))));
+        .user_agent(
+            args.user_agent
+                .as_deref()
+                .unwrap_or(concat!("safecurl/", env!("CARGO_PKG_VERSION"))),
+        );
     if let Some(t) = args.max_time {
         builder = builder.timeout(Duration::from_secs_f64(t));
     }
@@ -233,12 +269,18 @@ fn run(args: &Args) -> Result<(), Fail> {
 
         let mut req = agent.request(&method, url.as_str());
         for h in &args.headers {
-            let (name, value) = h
-                .split_once(':')
-                .ok_or_else(|| Fail(EXIT_USAGE, format!("bad header {h:?}, want \"Name: value\"")))?;
+            let (name, value) = h.split_once(':').ok_or_else(|| {
+                Fail(
+                    EXIT_USAGE,
+                    format!("bad header {h:?}, want \"Name: value\""),
+                )
+            })?;
             req = req.set(name.trim(), value.trim());
         }
-        let has_content_type = args.headers.iter().any(|h| h.to_ascii_lowercase().starts_with("content-type:"));
+        let has_content_type = args
+            .headers
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("content-type:"));
         if body.is_some() && !has_content_type {
             req = req.set("Content-Type", "application/x-www-form-urlencoded");
         }
@@ -261,7 +303,10 @@ fn run(args: &Args) -> Result<(), Fail> {
             Some(loc) if args.location && (300..400).contains(&status) => {
                 redirects += 1;
                 if redirects > args.max_redirs {
-                    return Err(Fail(EXIT_TOO_MANY_REDIRECTS, format!("more than {} redirects", args.max_redirs)));
+                    return Err(Fail(
+                        EXIT_TOO_MANY_REDIRECTS,
+                        format!("more than {} redirects", args.max_redirs),
+                    ));
                 }
                 if args.include {
                     write_headers(&resp, &mut io::stdout())?;
@@ -289,11 +334,16 @@ fn run(args: &Args) -> Result<(), Fail> {
         eprintln!("< {} {}", status, response.status_text());
     }
     if args.fail && status >= 400 {
-        return Err(Fail(EXIT_FAIL, format!("the requested URL returned error: {status}")));
+        return Err(Fail(
+            EXIT_FAIL,
+            format!("the requested URL returned error: {status}"),
+        ));
     }
 
     let mut out: Box<dyn Write> = match &args.output {
-        Some(path) => Box::new(File::create(path).map_err(|e| Fail(EXIT_OTHER, format!("can't write {path}: {e}")))?),
+        Some(path) => Box::new(
+            File::create(path).map_err(|e| Fail(EXIT_OTHER, format!("can't write {path}: {e}")))?,
+        ),
         None => Box::new(io::stdout().lock()),
     };
     if args.include || args.head {
@@ -314,9 +364,11 @@ fn transport_exit_code(e: &ureq::Error) -> u8 {
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
         // io::Error::source() skips the wrapped error, so look inside it too.
-        let tls = s
-            .downcast_ref::<rustls::Error>()
-            .or_else(|| s.downcast_ref::<io::Error>()?.get_ref()?.downcast_ref::<rustls::Error>());
+        let tls = s.downcast_ref::<rustls::Error>().or_else(|| {
+            s.downcast_ref::<io::Error>()?
+                .get_ref()?
+                .downcast_ref::<rustls::Error>()
+        });
         match tls {
             Some(rustls::Error::InvalidCertificate(_)) => return EXIT_TLS_CERT,
             Some(_) => return EXIT_TLS,
@@ -338,17 +390,27 @@ fn tls_config(allow_tls12: bool) -> Arc<rustls::ClientConfig> {
     } else {
         &[&rustls::version::TLS13]
     };
-    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_protocol_versions(versions)
-        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .expect("aws-lc-rs supports TLS 1.2 and 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Arc::new(config)
 }
 
 fn write_headers(resp: &ureq::Response, out: &mut dyn Write) -> io::Result<()> {
-    write!(out, "{} {} {}\r\n", resp.http_version(), resp.status(), resp.status_text())?;
+    write!(
+        out,
+        "{} {} {}\r\n",
+        resp.http_version(),
+        resp.status(),
+        resp.status_text()
+    )?;
     for name in resp.headers_names() {
         for value in resp.all(&name) {
             write!(out, "{name}: {value}\r\n")?;
