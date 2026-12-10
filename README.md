@@ -32,6 +32,12 @@ a fraudulent website" setting is off.
 The HTTP client is `ureq` with `rustls`. `safecurl` follows redirects itself,
 so it can check each hop.
 
+## Install
+
+```bash
+brew install pmarkowsky/tap/safecurl
+```
+
 ## Build
 
 ```bash
@@ -131,3 +137,7 @@ Codes below 100 match curl's meaning.
 - `safecurl` fails closed. If the framework does not load or a lookup fails,
   it does not fetch. Use `--fail-open` to change this.
 - Safari's on-device LLM phishing checker (`LLMSafetyChecker`) is not used.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
