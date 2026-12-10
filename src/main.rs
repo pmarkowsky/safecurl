@@ -9,12 +9,13 @@ use std::time::Duration;
 use clap::Parser;
 use url::Url;
 
-/// Exit codes. 0-99 mirror curl where they overlap (22 --fail, 35 TLS,
+/// Exit codes. 0-99 mirror curl where they overlap (6 DNS, 22 --fail, 35 TLS,
 /// 47 redirects, 60 certificate); the Safe Browsing ones are our own.
 const EXIT_BLOCKED: u8 = 100;
 const EXIT_CHECK_FAILED: u8 = 101;
 const EXIT_FAIL: u8 = 22;
 const EXIT_TOO_MANY_REDIRECTS: u8 = 47;
+const EXIT_DNS: u8 = 6;
 const EXIT_TLS: u8 = 35;
 const EXIT_TLS_CERT: u8 = 60;
 const EXIT_OTHER: u8 = 1;
@@ -305,8 +306,11 @@ fn run(args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// curl's codes for TLS failures: 60 for a bad peer certificate, 35 for the rest.
+/// curl's codes: 6 for DNS, 60 for a bad peer certificate, 35 for other TLS failures.
 fn transport_exit_code(e: &ureq::Error) -> u8 {
+    if e.kind() == ureq::ErrorKind::Dns {
+        return EXIT_DNS;
+    }
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
         // io::Error::source() skips the wrapped error, so look inside it too.

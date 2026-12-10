@@ -94,8 +94,9 @@ macOS keychain. A CA that is only in the keychain is not trusted.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Other error, such as DNS or connection failure |
+| 1 | Other error, such as a connection failure |
 | 2 | Usage error |
+| 6 | The host name did not resolve |
 | 22 | HTTP status 400 or higher with `-f` |
 | 35 | TLS handshake failed |
 | 47 | Too many redirects |
