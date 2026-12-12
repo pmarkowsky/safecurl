@@ -80,6 +80,7 @@ when `--proto` allows HTTP.
 | `--check-timeout SECONDS` | Time limit for each lookup (default 30) |
 | `--proto PROTOCOLS` | Protocols to allow, in curl's syntax (default `=https`). `all` also allows HTTP. |
 | `--proto-redir PROTOCOLS` | Protocols to allow on redirects with `-L` |
+| `--curves LIST` | Key exchange groups to offer, most preferred first, separated by `:` (see TLS below) |
 
 Check a URL without fetching it:
 
@@ -117,6 +118,25 @@ to turn it off.
 TLS 1.3 is the only version allowed by default. Use `--tlsv1.2` to also allow
 TLS 1.2. The crypto provider is aws-lc-rs, which negotiates the post-quantum
 hybrid key exchange X25519MLKEM768 when the server supports it.
+
+By default `safecurl` offers these key exchange groups, most preferred first:
+X25519MLKEM768, P-384, X25519 and P-256. The server makes the final choice. To
+offer other groups, or the same ones in a different order, use `--curves` with
+a colon-separated list, as in curl:
+
+```bash
+# Post-quantum only. Fails on servers without X25519MLKEM768.
+safecurl --curves X25519MLKEM768 https://example.com
+
+# Post-quantum, with P-384 as the only classical fallback.
+safecurl --curves X25519MLKEM768:P-384 https://example.com
+```
+
+The names are X25519MLKEM768, SecP256r1MLKEM768, MLKEM768, MLKEM1024, X25519,
+P-256 and P-384. The OpenSSL aliases `secp256r1`, `prime256v1` and `secp384r1`
+also work, in any case. If the server supports none of the listed groups, the
+handshake fails with exit code 35. Server support varies. For example, GitHub
+offers neither X25519MLKEM768 nor P-384.
 
 Trusted roots come from the bundled Mozilla set (`webpki-roots`), not the
 macOS keychain. A CA that is only in the keychain is not trusted.

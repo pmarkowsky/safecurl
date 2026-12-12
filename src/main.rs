@@ -161,6 +161,11 @@ struct Args {
     #[arg(long, value_name = "PROTOCOLS", value_parser = parse_protocols, default_value = "all")]
     proto_redir: Protocols,
 
+    /// Key exchange groups to offer, most preferred first, separated by ':'.
+    /// Example: X25519MLKEM768:P-384. The default prefers X25519MLKEM768.
+    #[arg(long, value_name = "LIST", value_parser = parse_curves)]
+    curves: Option<Curves>,
+
     /// Print help.
     #[arg(short = 'h', long, action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -350,7 +355,7 @@ fn run(args: &Args) -> Result<(), Fail> {
     };
 
     let mut builder = ureq::AgentBuilder::new()
-        .tls_config(tls_config(args.tlsv1_2))
+        .tls_config(tls_config(args)?)
         .redirects(0)
         .user_agent(
             args.user_agent
@@ -496,8 +501,8 @@ fn transport_exit_code(e: &ureq::Error) -> u8 {
     EXIT_OTHER
 }
 
-fn tls_config(allow_tls12: bool) -> Arc<rustls::ClientConfig> {
-    let versions: &[&rustls::SupportedProtocolVersion] = if allow_tls12 {
+fn tls_config(args: &Args) -> Result<Arc<rustls::ClientConfig>, Fail> {
+    let versions: &[&rustls::SupportedProtocolVersion] = if args.tlsv1_2 {
         &[&rustls::version::TLS13, &rustls::version::TLS12]
     } else {
         &[&rustls::version::TLS13]
@@ -505,14 +510,51 @@ fn tls_config(allow_tls12: bool) -> Arc<rustls::ClientConfig> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .expect("aws-lc-rs supports TLS 1.2 and 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Arc::new(config)
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(Curves(groups)) = &args.curves {
+        provider.kx_groups = groups.clone();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .map_err(|e| Fail(EXIT_USAGE, format!("bad TLS settings: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Key exchange groups for --curves, in the order the client prefers them.
+#[derive(Clone)]
+struct Curves(Vec<&'static dyn rustls::crypto::SupportedKxGroup>);
+
+/// curl's --curves syntax: a colon-separated list, most preferred first.
+/// Takes OpenSSL's names and the common aliases, in any case.
+fn parse_curves(spec: &str) -> Result<Curves, String> {
+    use rustls::crypto::aws_lc_rs::kx_group as g;
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+    for name in spec.split(':').map(str::trim).filter(|n| !n.is_empty()) {
+        let group = match name.to_ascii_lowercase().as_str() {
+            "x25519mlkem768" => g::X25519MLKEM768,
+            "secp256r1mlkem768" => g::SECP256R1MLKEM768,
+            "mlkem768" => g::MLKEM768,
+            "mlkem1024" => g::MLKEM1024,
+            "x25519" => g::X25519,
+            "p-256" | "secp256r1" | "prime256v1" => g::SECP256R1,
+            "p-384" | "secp384r1" => g::SECP384R1,
+            _ => {
+                return Err(format!(
+                    "unknown curve {name:?}; known: X25519MLKEM768, SecP256r1MLKEM768, \
+                     MLKEM768, MLKEM1024, X25519, P-256, P-384"
+                ));
+            }
+        };
+        if !groups.iter().any(|g| g.name() == group.name()) {
+            groups.push(group);
+        }
+    }
+    if groups.is_empty() {
+        return Err("no curves listed".into());
+    }
+    Ok(Curves(groups))
 }
 
 fn write_headers(resp: &ureq::Response, out: &mut dyn Write) -> io::Result<()> {
@@ -534,6 +576,44 @@ fn write_headers(resp: &ureq::Response, out: &mut dyn Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(spec: &str) -> Vec<String> {
+        let Ok(Curves(groups)) = parse_curves(spec) else {
+            panic!("{spec} rejected");
+        };
+        groups.iter().map(|g| format!("{:?}", g.name())).collect()
+    }
+
+    #[test]
+    fn curves_keep_order_and_accept_aliases() {
+        assert_eq!(
+            names("X25519MLKEM768:P-384"),
+            ["X25519MLKEM768", "secp384r1"]
+        );
+        assert_eq!(names("P-384:X25519MLKEM768")[0], "secp384r1");
+        assert_eq!(names("secp384r1"), ["secp384r1"]);
+        assert_eq!(names("prime256v1:p-256"), ["secp256r1"]);
+        assert_eq!(names("x25519"), ["X25519"]);
+        assert_eq!(
+            names("SecP256r1MLKEM768:MLKEM768:MLKEM1024"),
+            ["secp256r1MLKEM768", "MLKEM768", "MLKEM1024"]
+        );
+    }
+
+    #[test]
+    fn curves_reject_unknown_and_empty() {
+        let Err(msg) = parse_curves("P-384:P-999") else {
+            panic!("unknown curve accepted");
+        };
+        assert!(msg.contains("P-999"), "{msg}");
+        assert!(parse_curves("").is_err());
+    }
+
+    #[test]
+    fn curves_default_to_provider_order() {
+        let args = Args::try_parse_from(["safecurl", "x"]).unwrap();
+        assert!(args.curves.is_none());
+    }
 
     fn p(spec: &str) -> Protocols {
         parse_protocols(spec).unwrap()
