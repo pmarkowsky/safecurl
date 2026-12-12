@@ -153,8 +153,8 @@ struct Args {
     #[arg(long, default_value_t = 30.0)]
     check_timeout: f64,
 
-    /// Protocols to allow, in curl's syntax. "=https" allows only HTTPS.
-    #[arg(long, value_name = "PROTOCOLS", value_parser = parse_protocols, default_value = "all")]
+    /// Protocols to allow, in curl's syntax. "all" also allows HTTP.
+    #[arg(long, value_name = "PROTOCOLS", value_parser = parse_protocols, default_value = "=https")]
     proto: Protocols,
 
     /// Protocols to allow on redirects with -L. --proto also applies.
@@ -187,11 +187,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_url(raw: &str) -> Result<Url, Fail> {
+/// A URL without a scheme gets http:// as in curl, or https:// when --proto
+/// does not allow http.
+fn parse_url(raw: &str, proto: Protocols) -> Result<Url, Fail> {
     let with_scheme = if raw.contains("://") {
         raw.to_string()
-    } else {
+    } else if proto.allows("http") {
         format!("http://{raw}")
+    } else {
+        format!("https://{raw}")
     };
     let url =
         Url::parse(&with_scheme).map_err(|e| Fail(EXIT_USAGE, format!("bad URL {raw}: {e}")))?;
@@ -318,7 +322,7 @@ fn read_body(args: &Args) -> Result<Option<Vec<u8>>, Fail> {
 }
 
 fn run(args: &Args) -> Result<(), Fail> {
-    let mut url = parse_url(&args.url)?;
+    let mut url = parse_url(&args.url, args.proto)?;
     vet(&url, args, false)?;
     let origin_url = url.clone();
     let checker = ssb::Checker::new(Duration::from_secs_f64(args.check_timeout));
@@ -559,6 +563,27 @@ mod tests {
         };
         assert_eq!(code, EXIT_UNSUPPORTED_PROTOCOL);
         assert!(msg.contains("--proto"), "{msg}");
+    }
+
+    #[test]
+    fn proto_defaults_to_https_only() {
+        let args = Args::try_parse_from(["safecurl", "example.com"]).unwrap();
+        assert_eq!(args.proto, Protocols::HTTPS);
+        assert_eq!(args.proto_redir, Protocols::ALL);
+        let args = Args::try_parse_from(["safecurl", "--proto", "all", "x"]).unwrap();
+        assert_eq!(args.proto, Protocols::ALL);
+    }
+
+    #[test]
+    fn guessed_scheme_follows_proto() {
+        let url = |raw, proto| parse_url(raw, proto).ok().unwrap().to_string();
+        assert_eq!(url("example.com", Protocols::HTTPS), "https://example.com/");
+        assert_eq!(url("example.com", Protocols::ALL), "http://example.com/");
+        assert_eq!(url("example.com", Protocols::HTTP), "http://example.com/");
+        assert_eq!(
+            url("http://example.com", Protocols::HTTPS),
+            "http://example.com/"
+        );
     }
 
     #[test]

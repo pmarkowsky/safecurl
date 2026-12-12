@@ -55,7 +55,8 @@ update can change or remove the interface.
 safecurl [OPTIONS] <URL>
 ```
 
-A URL without a scheme gets `http://`, as in curl.
+A URL without a scheme gets `https://`. It gets `http://`, as in curl, only
+when `--proto` allows HTTP.
 
 | Option | What it does |
 | --- | --- |
@@ -77,7 +78,7 @@ A URL without a scheme gets `http://`, as in curl.
 | `--check-only` | Print the Safe Browsing verdict and do not fetch |
 | `--fail-open` | Fetch even when the Safe Browsing lookup fails |
 | `--check-timeout SECONDS` | Time limit for each lookup (default 30) |
-| `--proto PROTOCOLS` | Protocols to allow, in curl's syntax. `=https` allows only HTTPS. |
+| `--proto PROTOCOLS` | Protocols to allow, in curl's syntax (default `=https`). `all` also allows HTTP. |
 | `--proto-redir PROTOCOLS` | Protocols to allow on redirects with `-L` |
 
 Check a URL without fetching it:
@@ -93,15 +94,17 @@ https://testsafebrowsing.appspot.com/s/malware.html  UNSAFE (malware)
 
 `--proto` and `--proto-redir` take curl's syntax: a comma-separated list of
 `http`, `https` or `all`. A `+` prefix adds a protocol (the default), `-`
-removes it, and `=` allows only the ones listed. To allow HTTPS only,
-redirects included:
+removes it, and `=` allows only the ones listed.
+
+Unlike curl, `--proto` defaults to `=https`. `safecurl` refuses `http://`
+URLs and redirects to them unless you allow HTTP:
 
 ```bash
-safecurl --proto =https -L https://example.com
+safecurl --proto all http://example.com
 ```
 
 To allow an `http://` start but no redirect from HTTPS back to HTTP, use
-`--proto-redir =https`. A redirect must pass both `--proto` and
+`--proto all --proto-redir =https`. A redirect must pass both `--proto` and
 `--proto-redir`. A blocked protocol exits with code 1, as in curl.
 
 `safecurl` refuses any URL with a user name or password in it, such as
